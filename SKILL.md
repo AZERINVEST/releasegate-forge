@@ -10,7 +10,7 @@ Use this skill whenever an AI coding agent is about to merge a release PR, tag a
 ## Exposed Forge `rovo:mcp` Actions (`app.rovo.tag: relgate`)
 - `evaluate-release-readiness` (`{ "issueKey": "<JIRA-KEY>" }`)
 - `audit-runbook-coverage` (`{ "issueKey": "<JIRA-KEY>" }`)
-- `record-release-signoff` (`{ "issueKey": "<JIRA-KEY>", "note": "<REASON>" }`)
+- `record-release-signoff` (`{ "issueKey": "<JIRA-KEY>", "confirmed": true, "note": "<REASON>" }`)
 
 *(Tool names are discovered dynamically from your Atlassian MCP server with the `relgate` app tag.)*
 
@@ -25,4 +25,4 @@ Use this skill whenever an AI coding agent is about to merge a release PR, tag a
 3. **Verify Confluence runbook coverage:**
    Call `audit-runbook-coverage` with `{ "issueKey": "<JIRA-KEY>" }` to confirm at least one genuine Confluence page is linked and its fetched body contains concrete rollback instructions.
 4. **Record verified sign-off (only after explicit human confirmation & cleared blockers):**
-   Call `record-release-signoff` with `{ "issueKey": "<JIRA-KEY>", "note": "<REASON>" }`. Approver identity is derived server-side from the authenticated Atlassian user (`api.asUser()`) and bound to `contentHash` in an append-only Forge KVS sign-off log; any subsequent ticket or runbook edit automatically marks the sign-off stale.
+   Call `record-release-signoff` with `{ "issueKey": "<JIRA-KEY>", "confirmed": true, "note": "<REASON>" }` **ONLY** after the human user explicitly confirms they want to record release sign-off. The server rejects any call where `confirmed !== true` or where Gates 1–4 have blockers (`preSignOffBlocked`). Approver identity is derived server-side from the authenticated Atlassian user (`api.asUser()`) and bound to `contentHash` in immutable `signoff-event:` Forge KVS records; any subsequent ticket or runbook edit automatically marks the sign-off stale.

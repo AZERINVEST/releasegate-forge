@@ -18,7 +18,7 @@ Production regressions happen when release checks live in disconnected tools and
 2. **Rollback & Recovery Plan (`25 pts`, Hard Blocker)** — inspects Jira description AND live-fetched Confluence runbook bodies (`requestConfluence` v2 storage format), rejecting negated placeholders like *"no rollback plan yet"*.
 3. **Linked Confluence Runbook / Spec (`20 pts`, Hard Blocker on High/Critical/Unset priority)** — verifies genuine Atlassian Confluence links (rejects spoofed `/wiki/` URLs).
 4. **Zero Open Blockers & Subtasks (`25 pts`, Hard Blocker)** — surfaces exact `openBlockerKeys` (`blocked by`, `depends on`) and `openSubtaskKeys` using Jira `statusCategory`.
-5. **Ownership & Content-Bound Sign-Off (`10 pts`)** — requires an assignee and (for High/Critical/Unset priority) a verified `EDIT_ISSUES` user sign-off stored in an append-only Forge KVS log bound to SHA-256 `contentHash` (automatically flagged `STALE` if the ticket or runbook changes!).
+5. **Ownership & Content-Bound Sign-Off (`10 pts`, Hard Blocker on High/Critical/Unset priority)** — checks assignee and requires a verified `EDIT_ISSUES` user sign-off (`confirmed: true` on MCP/Rovo) stored in immutable per-event Forge KVS records (`signoff-event:*`) bound to SHA-256 `contentHash` (automatically flagged `STALE` and re-blocked if summary, assignee, status, description, or Confluence runbook changes!).
 
 ---
 
@@ -26,7 +26,7 @@ Production regressions happen when release checks live in disconnected tools and
 
 ```bash
 npm install
-npm test          # 9/9 deterministic security & invariant tests
+npm test          # 13/13 deterministic security & invariant tests
 forge login
 forge register
 forge deploy

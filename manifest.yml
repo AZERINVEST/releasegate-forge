@@ -43,9 +43,9 @@ modules:
         ALWAYS call evaluate-release-readiness and audit-runbook-coverage first.
         Never approve a release when hardBlocked is true or verdict is
         BLOCKED_MISSING_GATES. NEVER call record-release-signoff unless
-        hardBlocked is false AND the human user explicitly confirmed they want
-        to record sign-off. Report exact score, proof ruleHash, open blocker
-        keys, and concrete remediation steps.
+        preSignOffBlocked is false AND the human user explicitly says yes to
+        recording sign-off — and only then pass confirmed: true. Report exact
+        score, proof ruleHash, open blocker keys, and concrete remediation steps.
       conversationStarters:
         - Audit this Jira issue for release readiness
         - Check if our Confluence runbook and rollback plan are complete
