@@ -38,7 +38,7 @@ function extractVerifiedConfluencePageId(linkObj) {
   const globalId = String(linkObj?.globalId || '');
   const url = String(linkObj?.object?.url || '');
 
-  const isConfluenceApp = appType === 'com.atlassian.confluence' || globalId.includes('appId=') && globalId.includes('pageId=');
+  const isConfluenceApp = appType === 'com.atlassian.confluence';
   const isAtlassianCloudWiki = /^https:\/\/[a-z0-9-]+\.atlassian\.net\/wiki\//i.test(url);
   if (!isConfluenceApp && !isAtlassianCloudWiki) {
     return null;
@@ -125,7 +125,7 @@ async function loadIssueBundle(issueKey) {
           url: isSafeHttpUrl(rawUrl) ? rawUrl : '',
           body: '',
           version: null,
-          verifiedConfluence: true,
+          verifiedConfluence: false,
         };
 
         // Fetch actual Confluence page body (storage format) via user-delegated Confluence v2 API
@@ -140,9 +140,12 @@ async function loadIssueBundle(issueKey) {
             pageEntry.title = pageJson?.title || pageEntry.title;
             pageEntry.version = pageJson?.version?.number || null;
             pageEntry.body = pageJson?.body?.storage?.value || '';
+            pageEntry.verifiedConfluence = true;
+          } else {
+            confluenceFetchError = `Confluence page ${pageId} HTTP ${cfResp.status}`;
           }
         } catch (cfErr) {
-          console.warn(`[ReleaseGate] Confluence page ${pageId} body fetch failed:`, cfErr?.message || cfErr);
+          confluenceFetchError = cfErr?.message || `Confluence page ${pageId} fetch failed`;
         }
 
         confluencePages.push(pageEntry);
@@ -355,7 +358,8 @@ export async function recordSignOffHandler(payload, context) {
     };
   }
   try {
-    return await performVerifiedSignOff(issueKey, payload?.note || 'Approved via Rovo / MCP action', context);
+    const res = await performVerifiedSignOff(issueKey, payload?.note || 'Approved via Rovo / MCP action', context);
+    return { ...res, ok: !res.actionError };
   } catch (err) {
     return {
       ok: false,

@@ -85,6 +85,8 @@ export function evaluateReleaseReadiness({
       verdict: 'BLOCKED_MISSING_GATES',
       hardBlocked: true,
       summary: 'Invalid or missing Jira issue payload (fail-closed).',
+      passedCount: 0,
+      totalGates: 5,
       gates: [],
       openBlockerKeys: [],
       openSubtaskKeys: [],
@@ -208,7 +210,7 @@ export function evaluateReleaseReadiness({
 
   // Gate 5: Ownership & Fresh Verified Release Sign-Off (10 pts)
   const hasAssignee = Boolean(fields.assignee && (fields.assignee.displayName || fields.assignee.accountId));
-  const signOffStale = Boolean(signOff && signOff.contentHash && signOff.contentHash !== contentHash);
+  const signOffStale = Boolean(signOff && (!signOff.contentHash || signOff.contentHash !== contentHash));
   const hasFreshSignOff = Boolean(signOff && signOff.approvedByAccountId && signOff.approvedAt && !signOffStale);
   const gate5Passed = hasAssignee && (!isHighRiskPriority || hasFreshSignOff);
   const gate5 = {
