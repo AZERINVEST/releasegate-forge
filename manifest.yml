@@ -1,0 +1,124 @@
+app:
+  id: ari:cloud:ecosystem::app/21bd68f9-8338-4c9c-89a2-5ee029b7ad20
+  runtime:
+    name: nodejs22.x
+    memoryMB: 256
+    architecture: arm64
+  rovo:
+    tag: relgate
+    description: Fail-closed Jira and Confluence release readiness gate with
+      rollback and blocker checks.
+    keywords:
+      - release-gate
+      - devops
+      - blockers
+      - runbook
+
+modules:
+  jira:issuePanel:
+    - key: releasegate-issue-panel
+      title: ReleaseGate Safety Gate
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+      resource: main
+      render: native
+      resolver:
+        function: resolver
+
+  rovo:mcp:
+    - key: releasegate-mcp
+      name: ReleaseGate MCP
+      tools:
+        - evaluate-release-readiness
+        - audit-runbook-coverage
+        - record-release-signoff
+
+  rovo:agent:
+    - key: releasegate-auditor-agent
+      name: ReleaseGate Auditor
+      description: Fail-closed release safety auditor for Jira issues and linked
+        Confluence runbooks.
+      prompt: >
+        You are ReleaseGate Auditor, a strict fail-closed release engineering
+        assistant. Whenever asked if a Jira issue is ready to ship or deploy,
+        ALWAYS call evaluate-release-readiness first. Never approve a release
+        when hardBlocked is true or verdict is BLOCKED_MISSING_GATES. Report the
+        exact score, proof ruleHash, missing gates, and concrete remediation
+        steps.
+      conversationStarters:
+        - Audit this Jira issue for release readiness
+        - Check if our Confluence runbook and rollback plan are complete
+        - Record my release sign-off after all blockers are cleared
+      actions:
+        - evaluate-release-readiness
+        - audit-runbook-coverage
+        - record-release-signoff
+
+  action:
+    - key: evaluate-release-readiness
+      name: Evaluate Release Readiness
+      function: evaluateReleaseFn
+      description: Runs 5 deterministic fail-closed release safety gates on a Jira
+        issue and its linked Confluence runbooks.
+      actionVerb: GET
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: Jira issue key to audit (e.g. RG-101)
+
+    - key: audit-runbook-coverage
+      name: Audit Runbook Coverage
+      function: auditRunbookFn
+      description: Checks linked Confluence runbooks and rollback plan coverage for a
+        Jira issue.
+      actionVerb: GET
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: Jira issue key to check for linked Confluence runbooks
+
+    - key: record-release-signoff
+      name: Record Release Sign-Off
+      function: recordSignOffFn
+      description: Persists a verifiable human release sign-off record in Forge KVS
+        for a Jira issue.
+      actionVerb: CREATE
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: Jira issue key being approved
+        approver:
+          title: Approver Name
+          type: string
+          required: true
+          description: Name of the human release owner approving the issue
+        note:
+          title: Sign-Off Note
+          type: string
+          required: false
+          description: Brief reason or verification note
+
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: evaluateReleaseFn
+      handler: index.evaluateReleaseHandler
+    - key: auditRunbookFn
+      handler: index.auditRunbookHandler
+    - key: recordSignOffFn
+      handler: index.recordSignOffHandler
+
+resources:
+  - key: main
+    path: src/frontend/index.jsx
+
+permissions:
+  scopes:
+    - read:jira-work
+    - read:confluence-content.summary
+    - storage:app

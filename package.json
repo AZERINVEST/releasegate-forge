@@ -1,0 +1,17 @@
+{
+  "name": "releasegate-forge",
+  "version": "1.0.0",
+  "description": "ReleaseGate — Fail-Closed Jira + Confluence Release Safety Gate with Rovo Agent & Atlassian MCP",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@forge/api": "^6.0.0",
+    "@forge/bridge": "^4.4.0",
+    "@forge/kvs": "^1.0.4",
+    "@forge/react": "^11.1.0",
+    "@forge/resolver": "^1.6.11",
+    "react": "^18.2.0"
+  }
+}
