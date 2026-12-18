@@ -260,6 +260,10 @@ test('Audit2 P0-2 regression: rejects "Rollback is not required.", bare "feature
     confluencePages: [{ id: '1', title: 'Spec', body: 'Rollback plan: revert commit', verifiedConfluence: true }],
   });
   assert.equal(badAc.gates.find((g) => g.id === 'G1_ACCEPTANCE_CRITERIA').passed, false);
+  assert.equal(badAc.gates.find((g) => g.id === 'G1_ACCEPTANCE_CRITERIA').severity, 'BLOCKER');
+  assert.equal(badAc.hardBlocked, true);
+  assert.equal(badAc.preSignOffBlocked, true);
+  assert.equal(badAc.verdict, 'BLOCKED_MISSING_GATES');
 });
 
 test('Audit2 P0-3 regression: changing summary or assignee invalidates previous sign-off', () => {

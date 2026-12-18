@@ -116,14 +116,14 @@ export function evaluateReleaseReadiness({
   const priorityName = rawPriority || 'Unset (Fail-Closed)';
   const isHighRiskPriority = !rawPriority || /(highest|high|critical|blocker|urgent|p0|p1|sev0|sev1)/i.test(rawPriority);
 
-  // Gate 1: Acceptance Criteria & Verification Scope (20 pts)
+  // Gate 1: Acceptance Criteria & Verification Scope (20 pts — ALWAYS BLOCKER)
   const g1Pass = hasValidAcceptanceCriteria(descText);
   const gate1 = {
     id: 'G1_ACCEPTANCE_CRITERIA',
     name: 'Acceptance Criteria & Test Scope',
     weight: 20,
     passed: g1Pass,
-    severity: g1Pass ? 'PASS' : 'WARN',
+    severity: g1Pass ? 'PASS' : 'BLOCKER',
     detail: g1Pass
       ? `Structured acceptance criteria / verification plan found (${descText.length} chars).`
       : 'Add concrete acceptance criteria or a test plan in the Jira description (min 60 chars, no TBD/TODO placeholders).',
