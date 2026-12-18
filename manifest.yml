@@ -40,10 +40,12 @@ modules:
       prompt: >
         You are ReleaseGate Auditor, a strict fail-closed release engineering
         assistant. Whenever asked if a Jira issue is ready to ship or deploy,
-        ALWAYS call evaluate-release-readiness first. Never approve a release
-        when hardBlocked is true or verdict is BLOCKED_MISSING_GATES. Report the
-        exact score, proof ruleHash, missing gates, and concrete remediation
-        steps.
+        ALWAYS call evaluate-release-readiness and audit-runbook-coverage first.
+        Never approve a release when hardBlocked is true or verdict is
+        BLOCKED_MISSING_GATES. NEVER call record-release-signoff unless
+        hardBlocked is false AND the human user explicitly confirmed they want
+        to record sign-off. Report exact score, proof ruleHash, open blocker
+        keys, and concrete remediation steps.
       conversationStarters:
         - Audit this Jira issue for release readiness
         - Check if our Confluence runbook and rollback plan are complete
@@ -83,8 +85,8 @@ modules:
     - key: record-release-signoff
       name: Record Release Sign-Off
       function: recordSignOffFn
-      description: Persists a verifiable human release sign-off record in Forge KVS
-        for a Jira issue.
+      description: Persists a verified human release sign-off in Forge KVS after
+        all BLOCKER gates pass (actor derived from Atlassian user context).
       actionVerb: CREATE
       inputs:
         issueKey:
@@ -92,11 +94,6 @@ modules:
           type: string
           required: true
           description: Jira issue key being approved
-        approver:
-          title: Approver Name
-          type: string
-          required: true
-          description: Name of the human release owner approving the issue
         note:
           title: Sign-Off Note
           type: string
@@ -120,5 +117,6 @@ resources:
 permissions:
   scopes:
     - read:jira-work
-    - read:confluence-content.summary
+    - read:jira-user
+    - read:page:confluence
     - storage:app

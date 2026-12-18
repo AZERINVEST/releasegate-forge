@@ -16,7 +16,7 @@ import ForgeReconciler, {
 import { invoke } from '@forge/bridge';
 
 function verdictAppearance(verdict) {
-  if (verdict === 'SAFE_TO_SHIP') return 'confirmation';
+  if (verdict === 'SAFE_TO_SHIP') return 'success';
   if (verdict === 'CAUTION_NEEDS_REVIEW') return 'warning';
   return 'error';
 }
@@ -26,38 +26,49 @@ function gateLozengeAppearance(gate) {
   return gate.severity === 'BLOCKER' ? 'removed' : 'moved';
 }
 
+function formatUtc(iso) {
+  if (!iso) return '';
+  return String(iso).replace('T', ' ').slice(0, 19) + ' UTC';
+}
+
 const App = () => {
   const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
 
-  const loadReport = useCallback(async () => {
-    setLoading(true);
+  const loadReport = useCallback(async (forcePersist = false) => {
     setError(null);
+    if (!report) setLoading(true);
+    else setBusy(true);
     try {
-      const res = await invoke('getGateReport');
+      const res = await invoke(forcePersist ? 'reEvaluateGate' : 'getGateReport');
       setReport(res);
+      if (res?.actionError) setError(res.actionError);
     } catch (err) {
       setError(err?.message || 'Failed to evaluate ReleaseGate.');
     } finally {
       setLoading(false);
+      setBusy(false);
     }
-  }, []);
+  }, [report]);
 
   useEffect(() => {
-    loadReport();
-  }, [loadReport]);
+    invoke('getGateReport')
+      .then((res) => setReport(res))
+      .catch((err) => setError(err?.message || 'Failed to evaluate ReleaseGate.'))
+      .finally(() => setLoading(false));
+  }, []);
 
   const handleSignOff = async () => {
     setBusy(true);
+    setError(null);
     try {
       const res = await invoke('recordSignOff', {
-        issueKey: report?.issueKey,
-        approver: 'Release Owner (Jira Panel)',
         note: 'Verified release gates in Jira Issue Panel',
       });
       setReport(res);
+      if (res?.actionError) setError(res.actionError);
     } catch (err) {
       setError(err?.message || 'Sign-off failed.');
     } finally {
@@ -67,11 +78,12 @@ const App = () => {
 
   const handleClearSignOff = async () => {
     setBusy(true);
+    setError(null);
     try {
-      const res = await invoke('clearSignOff', { issueKey: report?.issueKey });
+      const res = await invoke('clearSignOff');
       setReport(res);
     } catch (err) {
-      setError(err?.message || 'Failed to clear sign-off.');
+      setError(err?.message || 'Failed to revoke sign-off.');
     } finally {
       setBusy(false);
     }
@@ -86,15 +98,18 @@ const App = () => {
     );
   }
 
-  if (error) {
+  if (!report) {
     return (
       <SectionMessage appearance="error" title="ReleaseGate Evaluation Error">
-        <Text>{error}</Text>
+        <Stack space="space.100">
+          <Text>{error || 'Unable to load ReleaseGate report.'}</Text>
+          <Button appearance="primary" onClick={() => loadReport(false)}>
+            Retry
+          </Button>
+        </Stack>
       </SectionMessage>
     );
   }
-
-  if (!report) return null;
 
   return (
     <Stack space="space.200">
@@ -109,21 +124,32 @@ const App = () => {
           </Text>
           {report.hardBlocked && (
             <Text>
-              <Strong>Fail-Closed Enforcement Active:</Strong> Resolve all BLOCKER gates before merging or deploying.
+              <Strong>Fail-Closed Enforcement Active:</Strong> Resolve all BLOCKER gates before recording sign-off or
+              deploying.
             </Text>
           )}
         </Stack>
       </SectionMessage>
 
+      {error && (
+        <SectionMessage appearance="error" title="Action Notice">
+          <Text>{error}</Text>
+        </SectionMessage>
+      )}
+
       <Inline spread="space-between" alignBlock="center">
         <Heading as="h4">Release Safety Gates ({report.ruleVersion})</Heading>
         <ButtonGroup>
-          <Button appearance="subtle" onClick={loadReport} isDisabled={busy}>
+          <Button appearance="subtle" onClick={() => loadReport(true)} isDisabled={busy}>
             Re-Evaluate
           </Button>
-          {!report.signOff ? (
-            <Button appearance="primary" onClick={handleSignOff} isDisabled={busy}>
-              Record Release Sign-Off
+          {!report.signOff || report.signOff.stale ? (
+            <Button
+              appearance="primary"
+              onClick={handleSignOff}
+              isDisabled={busy || report.hardBlocked}
+            >
+              {report.signOff?.stale ? 'Re-Sign Release' : 'Record Release Sign-Off'}
             </Button>
           ) : (
             <Button appearance="warning" onClick={handleClearSignOff} isDisabled={busy}>
@@ -138,9 +164,11 @@ const App = () => {
           <Box key={g.id} padding="space.150" backgroundColor="color.background.neutral.subtle">
             <Stack space="space.050">
               <Inline spread="space-between" alignBlock="center">
-                <Strong>
-                  {g.name} ({g.weight} pts)
-                </Strong>
+                <Text>
+                  <Strong>
+                    {g.name} ({g.weight} pts)
+                  </Strong>
+                </Text>
                 <Lozenge appearance={gateLozengeAppearance(g)}>
                   {g.passed ? 'PASS' : g.severity}
                 </Lozenge>
@@ -152,33 +180,23 @@ const App = () => {
       </Stack>
 
       {report.signOff && (
-        <SectionMessage appearance="information" title="Recorded Release Sign-Off (Forge KVS)">
+        <SectionMessage
+          appearance={report.signOff.stale ? 'warning' : 'information'}
+          title={report.signOff.stale ? 'Stale Release Sign-Off (Content Changed)' : 'Verified Release Sign-Off (Forge KVS)'}
+        >
           <Text>
-            Approved by <Strong>{report.signOff.approvedBy}</Strong> at <Code>{report.signOff.approvedAt}</Code> —{' '}
-            {report.signOff.note}
+            Approved by <Strong>{report.signOff.approvedByName || report.signOff.approvedByAccountId}</Strong> at{' '}
+            <Code>{formatUtc(report.signOff.approvedAt)}</Code> — {report.signOff.note}
           </Text>
         </SectionMessage>
-      )}
-
-      {Array.isArray(report.gates) && report.gates.some((g) => !g.passed) && (
-        <Stack space="space.050">
-          <Heading as="h5">Remediation Checklist</Heading>
-          {report.gates
-            .filter((g) => !g.passed)
-            .map((g) => (
-              <Text key={`rem-${g.id}`}>
-                • <Strong>{g.name}</Strong> ({g.severity}): {g.detail}
-              </Text>
-            ))}
-        </Stack>
       )}
 
       {Array.isArray(report.recentRuns) && report.recentRuns.length > 0 && (
         <Stack space="space.050">
           <Heading as="h5">Recent Audit Proof Runs (Forge KVS)</Heading>
-          {report.recentRuns.slice(0, 3).map((r, idx) => (
-            <Text key={`run-${idx}`}>
-              <Code>{r.ruleHash}</Code> · <Strong>{r.verdict}</Strong> ({r.score}/100) · {r.evaluatedAt}
+          {report.recentRuns.slice(0, 3).map((r) => (
+            <Text key={`${r.ruleHash}-${r.evaluatedAt}`}>
+              <Code>{r.ruleHash}</Code> · <Strong>{r.verdict}</Strong> ({r.score}/100) · {formatUtc(r.evaluatedAt)}
             </Text>
           ))}
         </Stack>

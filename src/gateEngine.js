@@ -1,44 +1,83 @@
 import crypto from 'node:crypto';
 
-export const RULE_VERSION = 'releasegate-v1.0.0';
+export const RULE_VERSION = 'releasegate-v2.0.0';
 
-const DONE_STATUS_CATEGORIES = new Set(['done', 'closed', 'resolved', 'complete', 'completed']);
+const DONE_STATUS_CATEGORIES = new Set(['done']);
+const DONE_STATUS_NAMES = new Set(['done', 'closed', 'resolved']);
 
 /**
- * Extracts plain text from Atlassian Document Format (ADF) or plain string.
+ * Extracts plain text from Atlassian Document Format (ADF), XHTML storage, or plain string.
  */
 export function extractPlainText(input) {
   if (!input) return '';
-  if (typeof input === 'string') return input;
+  if (typeof input === 'string') {
+    return input
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
   if (Array.isArray(input)) return input.map(extractPlainText).filter(Boolean).join(' ');
   if (typeof input === 'object') {
     const parts = [];
     if (typeof input.text === 'string') parts.push(input.text);
+    if (input.type === 'inlineCard' && typeof input.attrs?.url === 'string') {
+      parts.push(input.attrs.url);
+    }
     if (Array.isArray(input.content)) parts.push(extractPlainText(input.content));
     return parts.join(' ').replace(/\s+/g, ' ').trim();
   }
   return '';
 }
 
+export function isValidIssueKey(key) {
+  return typeof key === 'string' && key.length <= 32 && /^[A-Z][A-Z0-9_]*-\d+$/.test(key.trim().toUpperCase());
+}
+
 function isDoneStatus(statusObj) {
   if (!statusObj) return false;
-  const cat = String(statusObj.statusCategory?.key || statusObj.statusCategory?.name || '').toLowerCase();
-  const name = String(statusObj.name || statusObj || '').toLowerCase();
-  return DONE_STATUS_CATEGORIES.has(cat) || DONE_STATUS_CATEGORIES.has(name);
+  const cat = String(statusObj.statusCategory?.key || '').toLowerCase();
+  if (cat) return DONE_STATUS_CATEGORIES.has(cat);
+  const name = String(statusObj.name || statusObj || '').toLowerCase().trim();
+  return DONE_STATUS_NAMES.has(name);
 }
 
 /**
- * Deterministic, fail-closed Release Readiness Evaluator.
- * Evaluates 5 release gates across Jira issue metadata, subtasks/links, and linked Confluence runbooks.
- *
- * @param {object} payload
- * @param {object} payload.issue - Normalized Jira issue payload
- * @param {Array<object>} [payload.confluencePages] - Linked Confluence runbooks/specs
- * @param {object|null} [payload.signOff] - Persisted human sign-off record from Forge KVS
- * @returns {object} Deterministic audit report with score, verdict, gates, ruleHash, and remediationChecklist
+ * Detects genuine rollback / recovery instructions while rejecting negated or TODO placeholders
+ * (e.g., "no rollback plan", "missing rollback", "TODO: rollback", "without rollback").
  */
-export function evaluateReleaseReadiness({ issue, confluencePages = [], signOff = null } = {}) {
-  if (!issue || typeof issue !== 'object' || !issue.key) {
+function hasValidRollbackPlan(text) {
+  if (!text || text.length < 15) return false;
+  const sentences = text.split(/[\n.!?;]+/).map((s) => s.trim()).filter(Boolean);
+  const positiveRe = /\b(rollback|roll back|revert|feature flag|kill switch|fallback plan|recovery plan|hotfix procedure)\b/i;
+  const negativeRe = /\b(no|not|none|missing|without|lacks?|tbd|todo|pending|needs?)\b.{0,28}\b(rollback|roll back|revert|feature flag|kill switch|fallback|recovery)\b|\b(rollback|roll back|revert|feature flag|kill switch|fallback|recovery)\b.{0,24}\b(tbd|todo|missing|none|not yet|n\/a|pending)\b/i;
+
+  return sentences.some((s) => positiveRe.test(s) && !negativeRe.test(s));
+}
+
+/**
+ * Detects real acceptance criteria / test plan while rejecting trivial placeholders ("TBD", "TODO", "[ ]").
+ */
+function hasValidAcceptanceCriteria(descText) {
+  if (!descText || descText.length < 60) return false;
+  const sentences = descText.split(/[\n.!?;]+/).map((s) => s.trim()).filter(Boolean);
+  const criteriaRe = /\b(acceptance criteria|given\s+.+\s+when\s+|test plan|verification|definition of done|expected behavior|verified by|integration tests?)\b/i;
+  const placeholderRe = /\b(acceptance criteria|test plan|verification|definition of done)\b.{0,20}\b(tbd|todo|none|n\/a|pending)\b/i;
+  return sentences.some((s) => criteriaRe.test(s) && !placeholderRe.test(s));
+}
+
+/**
+ * Deterministic, fail-closed Release Readiness Evaluator (v2.0.0).
+ */
+export function evaluateReleaseReadiness({
+  issue,
+  confluencePages = [],
+  confluenceFetchError = null,
+  signOff = null,
+  signOffEvents = [],
+} = {}) {
+  if (!issue || typeof issue !== 'object' || !isValidIssueKey(issue.key)) {
+    const hash = crypto.createHash('sha256').update(`${RULE_VERSION}:invalid`).digest('hex');
     return {
       ok: false,
       ruleVersion: RULE_VERSION,
@@ -47,88 +86,99 @@ export function evaluateReleaseReadiness({ issue, confluencePages = [], signOff 
       hardBlocked: true,
       summary: 'Invalid or missing Jira issue payload (fail-closed).',
       gates: [],
+      openBlockerKeys: [],
+      openSubtaskKeys: [],
+      linkedConfluencePages: [],
       missingItems: ['Provide a valid Jira issue key and fields payload.'],
-      remediationChecklist: ['- [ ] Supply a valid Jira issue key before running ReleaseGate.'],
-      ruleHash: crypto.createHash('sha256').update(`${RULE_VERSION}:invalid`).digest('hex').slice(0, 16),
+      remediationChecklist: ['Supply a valid Jira issue key before running ReleaseGate.'],
+      contentHash: hash,
+      ruleHash: hash.slice(0, 16),
+      evaluatedAt: new Date().toISOString(),
     };
   }
 
   const fields = issue.fields || {};
   const summaryText = String(fields.summary || '').trim();
   const descText = extractPlainText(fields.description);
-  const combinedConfluenceText = (confluencePages || [])
-    .map((p) => `${p.title || ''} ${extractPlainText(p.body || p.excerpt || '')}`)
-    .join(' ');
-  const fullCorpus = `${summaryText}\n${descText}\n${combinedConfluenceText}`.toLowerCase();
 
-  const priorityName = String(fields.priority?.name || 'Medium');
-  const isHighRiskPriority = /^(highest|high|critical|blocker|p0|p1)$/i.test(priorityName);
+  // Only inspect genuine verified Confluence page bodies (never title-only or issue summary for rollback!)
+  const validPages = (confluencePages || []).filter((p) => p && p.verifiedConfluence && (p.id || p.url));
+  const confluenceBodyText = validPages
+    .map((p) => extractPlainText(p.body || ''))
+    .filter(Boolean)
+    .join('\n');
+  const rollbackCorpus = `${descText}\n${confluenceBodyText}`;
 
-  // 1. Gate 1: Acceptance Criteria & Verification Scope (20 pts)
-  const hasAcceptanceCriteria =
-    /(acceptance criteria|given\s+.+\s+when\s+|test plan|verification|definition of done|expected behavior|\[[ x]\])/i.test(
-      descText
-    ) && descText.length >= 60;
+  const rawPriority = fields.priority?.name ? String(fields.priority.name).trim() : null;
+  const priorityName = rawPriority || 'Unset (Fail-Closed)';
+  const isHighRiskPriority = !rawPriority || /(highest|high|critical|blocker|urgent|p0|p1|sev0|sev1)/i.test(rawPriority);
+
+  // Gate 1: Acceptance Criteria & Verification Scope (20 pts)
+  const g1Pass = hasValidAcceptanceCriteria(descText);
   const gate1 = {
     id: 'G1_ACCEPTANCE_CRITERIA',
     name: 'Acceptance Criteria & Test Scope',
     weight: 20,
-    passed: hasAcceptanceCriteria,
-    severity: hasAcceptanceCriteria ? 'PASS' : 'WARN',
-    detail: hasAcceptanceCriteria
-      ? `Found structured acceptance/test criteria (${descText.length} chars).`
-      : 'Description lacks clear acceptance criteria or verification steps (min 60 chars + criteria keywords).',
+    passed: g1Pass,
+    severity: g1Pass ? 'PASS' : 'WARN',
+    detail: g1Pass
+      ? `Structured acceptance criteria / verification plan found (${descText.length} chars).`
+      : 'Add concrete acceptance criteria or a test plan in the Jira description (min 60 chars, no TBD/TODO placeholders).',
   };
 
-  // 2. Gate 2: Explicit Rollback & Recovery Plan (25 pts — hard blocker for High/Critical)
-  const hasRollbackPlan =
-    /(rollback|roll back|revert|feature flag|kill switch|fallback plan|recovery plan|hotfix procedure)/i.test(
-      fullCorpus
-    );
+  // Gate 2: Explicit Rollback & Recovery Plan (25 pts — ALWAYS BLOCKER)
+  const g2Pass = hasValidRollbackPlan(rollbackCorpus);
   const gate2 = {
     id: 'G2_ROLLBACK_PLAN',
     name: 'Rollback & Recovery Plan',
     weight: 25,
-    passed: hasRollbackPlan,
-    severity: hasRollbackPlan ? 'PASS' : 'BLOCKER',
-    detail: hasRollbackPlan
-      ? 'Rollback / revert / feature-flag recovery path detected.'
-      : 'No rollback, revert, or feature-flag recovery plan found in Jira description or linked Confluence runbook.',
+    passed: g2Pass,
+    severity: g2Pass ? 'PASS' : 'BLOCKER',
+    detail: g2Pass
+      ? 'Concrete rollback / revert / feature-flag recovery instructions found in Jira description or Confluence runbook body.'
+      : 'No concrete rollback, revert, or feature-flag recovery instructions found in Jira description or linked Confluence runbook body.',
   };
 
-  // 3. Gate 3: Confluence Runbook / Spec Coverage (20 pts)
-  const validPages = (confluencePages || []).filter((p) => p && (p.id || p.url || p.title));
-  const hasRunbook = validPages.length > 0;
+  // Gate 3: Linked Confluence Runbook / Spec Coverage (20 pts — BLOCKER on High/Critical/Unset)
+  const hasRunbook = validPages.length > 0 && !confluenceFetchError;
   const gate3 = {
     id: 'G3_CONFLUENCE_RUNBOOK',
     name: 'Linked Confluence Runbook / Spec',
     weight: 20,
     passed: hasRunbook,
     severity: hasRunbook ? 'PASS' : isHighRiskPriority ? 'BLOCKER' : 'WARN',
-    detail: hasRunbook
-      ? `${validPages.length} linked Confluence page(s) verified (${validPages.map((p) => p.title || p.id).slice(0, 2).join(', ')}).`
-      : 'No linked Confluence runbook or release spec found on this issue.',
+    detail: confluenceFetchError
+      ? `Confluence lookup failed (${confluenceFetchError}) — fail-closed.`
+      : hasRunbook
+      ? `${validPages.length} verified Confluence page(s) linked (${validPages.map((p) => p.title || p.id).slice(0, 2).join(', ')}).`
+      : 'No verified Atlassian Confluence runbook/spec page is linked to this Jira issue.',
   };
 
-  // 4. Gate 4: Zero Open Blockers & Unfinished Subtasks (25 pts — ALWAYS hard blocker)
+  // Gate 4: Zero Open Blockers & Unfinished Subtasks (25 pts — ALWAYS BLOCKER)
   const subtasks = Array.isArray(fields.subtasks) ? fields.subtasks : [];
-  const openSubtasks = subtasks.filter((st) => !isDoneStatus(st?.fields?.status || st?.status));
+  const openSubtaskKeys = subtasks
+    .filter((st) => !isDoneStatus(st?.fields?.status || st?.status))
+    .map((st) => st?.key)
+    .filter(Boolean);
 
   const issueLinks = Array.isArray(fields.issuelinks) ? fields.issuelinks : [];
-  const openBlockers = issueLinks.filter((lnk) => {
-    const inwardType = String(lnk?.type?.inward || '').toLowerCase();
-    const isBlockedBy = inwardType.includes('blocked by') || inwardType.includes('blocks');
-    if (lnk?.inwardIssue && inwardType.includes('blocked by')) {
-      return !isDoneStatus(lnk.inwardIssue?.fields?.status);
+  const openBlockerKeys = [];
+  for (const lnk of issueLinks) {
+    const inward = String(lnk?.type?.inward || '').toLowerCase();
+    const outward = String(lnk?.type?.outward || '').toLowerCase();
+    if (lnk?.inwardIssue && (inward.includes('blocked by') || inward.includes('depends on'))) {
+      if (!isDoneStatus(lnk.inwardIssue?.fields?.status)) {
+        openBlockerKeys.push(lnk.inwardIssue.key || 'UNKNOWN');
+      }
     }
-    if (lnk?.outwardIssue && isBlockedBy && String(lnk?.type?.outward || '').toLowerCase().includes('is blocked by')) {
-      return !isDoneStatus(lnk.outwardIssue?.fields?.status);
+    if (lnk?.outwardIssue && (outward.includes('is blocked by') || outward.includes('depends on'))) {
+      if (!isDoneStatus(lnk.outwardIssue?.fields?.status)) {
+        openBlockerKeys.push(lnk.outwardIssue.key || 'UNKNOWN');
+      }
     }
-    return false;
-  });
+  }
 
-  const blockerCount = openSubtasks.length + openBlockers.length;
-  const gate4Passed = blockerCount === 0;
+  const gate4Passed = openSubtaskKeys.length === 0 && openBlockerKeys.length === 0;
   const gate4 = {
     id: 'G4_BLOCKER_CHAIN',
     name: 'Open Blockers & Subtasks',
@@ -137,13 +187,30 @@ export function evaluateReleaseReadiness({ issue, confluencePages = [], signOff 
     severity: gate4Passed ? 'PASS' : 'BLOCKER',
     detail: gate4Passed
       ? `All ${subtasks.length} subtask(s) and blocker links are resolved.`
-      : `Found ${openBlockers.length} unresolved blocker link(s) and ${openSubtasks.length} open subtask(s).`,
+      : `Unresolved dependencies — blockers: [${openBlockerKeys.join(', ') || 'none'}], open subtasks: [${openSubtaskKeys.join(', ') || 'none'}].`,
   };
 
-  // 5. Gate 5: Ownership & Sign-Off Hygiene (10 pts)
+  // Compute full SHA-256 contentHash BEFORE evaluating sign-off staleness
+  const contentPayload = JSON.stringify({
+    ruleVersion: RULE_VERSION,
+    key: issue.key,
+    priority: priorityName,
+    descHash: crypto.createHash('sha256').update(descText).digest('hex'),
+    confluence: validPages.map((p) => ({
+      id: p.id,
+      version: p.version || null,
+      bodyHash: crypto.createHash('sha256').update(extractPlainText(p.body || '')).digest('hex'),
+    })),
+    openBlockerKeys: [...openBlockerKeys].sort(),
+    openSubtaskKeys: [...openSubtaskKeys].sort(),
+  });
+  const contentHash = crypto.createHash('sha256').update(contentPayload).digest('hex');
+
+  // Gate 5: Ownership & Fresh Verified Release Sign-Off (10 pts)
   const hasAssignee = Boolean(fields.assignee && (fields.assignee.displayName || fields.assignee.accountId));
-  const hasSignOff = Boolean(signOff && signOff.approvedBy && signOff.approvedAt);
-  const gate5Passed = hasAssignee && (!isHighRiskPriority || hasSignOff);
+  const signOffStale = Boolean(signOff && signOff.contentHash && signOff.contentHash !== contentHash);
+  const hasFreshSignOff = Boolean(signOff && signOff.approvedByAccountId && signOff.approvedAt && !signOffStale);
+  const gate5Passed = hasAssignee && (!isHighRiskPriority || hasFreshSignOff);
   const gate5 = {
     id: 'G5_OWNER_SIGNOFF',
     name: 'Ownership & Release Sign-Off',
@@ -151,21 +218,19 @@ export function evaluateReleaseReadiness({ issue, confluencePages = [], signOff 
     passed: gate5Passed,
     severity: gate5Passed ? 'PASS' : 'WARN',
     detail: gate5Passed
-      ? hasSignOff
-        ? `Assigned to ${fields.assignee.displayName || fields.assignee.accountId}; signed off by ${signOff.approvedBy}.`
+      ? hasFreshSignOff
+        ? `Assigned to ${fields.assignee.displayName || fields.assignee.accountId}; verified sign-off by ${signOff.approvedByName || signOff.approvedByAccountId}.`
         : `Assigned to ${fields.assignee.displayName || fields.assignee.accountId}.`
       : !hasAssignee
       ? 'Issue has no assigned release owner.'
-      : `High-risk (${priorityName}) issue requires recorded ReleaseGate sign-off before deploy.`,
+      : signOffStale
+      ? 'Previous sign-off is STALE because issue content, blockers, or runbook changed — re-sign required.'
+      : `High-risk or unset priority (${priorityName}) requires a recorded ReleaseGate sign-off after blockers clear.`,
   };
 
   const gates = [gate1, gate2, gate3, gate4, gate5];
   const score = gates.reduce((acc, g) => acc + (g.passed ? g.weight : 0), 0);
 
-  // Fail-closed verdict rules:
-  // Any BLOCKER failure OR score < 60 => BLOCKED_MISSING_GATES
-  // Score 60-79 => CAUTION_NEEDS_REVIEW
-  // Score >= 80 with 0 BLOCKER failures => SAFE_TO_SHIP
   const hardBlocked = gates.some((g) => !g.passed && g.severity === 'BLOCKER');
   let verdict = 'SAFE_TO_SHIP';
   if (hardBlocked || score < 60) {
@@ -175,18 +240,13 @@ export function evaluateReleaseReadiness({ issue, confluencePages = [], signOff 
   }
 
   const missingItems = gates.filter((g) => !g.passed).map((g) => `[${g.severity}] ${g.name}: ${g.detail}`);
-  const remediationChecklist = gates
-    .filter((g) => !g.passed)
-    .map((g) => `- [ ] **${g.name}** (${g.severity}): ${g.detail}`);
+  const remediationChecklist = gates.filter((g) => !g.passed).map((g) => `${g.name} (${g.severity}): ${g.detail}`);
 
-  const canonicalInput = JSON.stringify({
-    ruleVersion: RULE_VERSION,
-    key: issue.key,
-    priorityName,
-    gates: gates.map((g) => [g.id, g.passed]),
-    signOff: signOff ? { approvedBy: signOff.approvedBy, approvedAt: signOff.approvedAt } : null,
-  });
-  const ruleHash = crypto.createHash('sha256').update(canonicalInput).digest('hex').slice(0, 16);
+  const ruleHash = crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ contentHash, verdict, score, signOffFresh: hasFreshSignOff }))
+    .digest('hex')
+    .slice(0, 16);
 
   return {
     ok: true,
@@ -200,12 +260,14 @@ export function evaluateReleaseReadiness({ issue, confluencePages = [], signOff 
     passedCount: gates.filter((g) => g.passed).length,
     totalGates: gates.length,
     gates,
+    openBlockerKeys,
+    openSubtaskKeys,
+    linkedConfluencePages: validPages.map((p) => ({ id: p.id, title: p.title, url: p.url, version: p.version || null })),
     missingItems,
-    remediationChecklist:
-      remediationChecklist.length > 0
-        ? remediationChecklist
-        : ['- [x] All 5 ReleaseGate safety checks passed. Ready to ship.'],
-    signOff: signOff || null,
+    remediationChecklist,
+    signOff: signOff ? { ...signOff, stale: signOffStale } : null,
+    signOffEvents: Array.isArray(signOffEvents) ? signOffEvents.slice(0, 10) : [],
+    contentHash,
     ruleHash,
     evaluatedAt: new Date().toISOString(),
   };

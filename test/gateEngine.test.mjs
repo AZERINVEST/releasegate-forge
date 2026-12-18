@@ -1,17 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateReleaseReadiness, extractPlainText, RULE_VERSION } from '../src/gateEngine.js';
+import { evaluateReleaseReadiness, extractPlainText, isValidIssueKey, RULE_VERSION } from '../src/gateEngine.js';
 
-test('extractPlainText handles ADF nested objects and strings', () => {
-  assert.equal(extractPlainText('Rollback via feature flag'), 'Rollback via feature flag');
+test('extractPlainText handles ADF nested objects, inlineCards, and XHTML storage', () => {
+  assert.equal(extractPlainText('<p>Rollback via <strong>feature flag</strong></p>'), 'Rollback via feature flag');
   const adf = {
     type: 'doc',
     content: [
       { type: 'paragraph', content: [{ type: 'text', text: 'Acceptance criteria: verify 200 OK.' }] },
-      { type: 'paragraph', content: [{ type: 'text', text: 'Rollback plan: disable flag.' }] },
+      { type: 'inlineCard', attrs: { url: 'https://example.atlassian.net/wiki/pages/123' } },
     ],
   };
-  assert.match(extractPlainText(adf), /Acceptance criteria.*Rollback plan/);
+  assert.match(extractPlainText(adf), /Acceptance criteria.*pages\/123/);
+});
+
+test('isValidIssueKey accepts 1-letter project keys and rejects malformed/oversized keys', () => {
+  assert.equal(isValidIssueKey('X-1'), true);
+  assert.equal(isValidIssueKey('KAN-101'), true);
+  assert.equal(isValidIssueKey('!!!'), false);
+  assert.equal(isValidIssueKey('A'.repeat(40) + '-1'), false);
+  assert.equal(isValidIssueKey(null), false);
 });
 
 test('fail-closed on missing or invalid issue payload', () => {
@@ -22,7 +30,7 @@ test('fail-closed on missing or invalid issue payload', () => {
   assert.equal(res.score, 0);
 });
 
-test('returns SAFE_TO_SHIP (100/100) when all 5 gates pass', () => {
+test('returns SAFE_TO_SHIP (100/100) when all 5 gates pass with verified Confluence body & fresh sign-off', () => {
   const issue = {
     key: 'RG-101',
     fields: {
@@ -30,15 +38,36 @@ test('returns SAFE_TO_SHIP (100/100) when all 5 gates pass', () => {
       priority: { name: 'High' },
       assignee: { displayName: 'Rahman Huseynov', accountId: 'acc-1' },
       description:
-        'Acceptance criteria: All webhook payloads verified with HMAC-SHA256. Test plan: 14 integration tests pass. Rollback plan: revert env secret and disable feature flag within 60s.',
+        'Acceptance criteria: All webhook payloads verified with HMAC-SHA256. Integration tests pass in staging.',
       subtasks: [{ key: 'RG-102', fields: { status: { name: 'Done', statusCategory: { key: 'done' } } } }],
       issuelinks: [],
     },
   };
+  const confluencePages = [
+    {
+      id: '65681',
+      title: 'Webhook Rotation Runbook',
+      url: 'https://testedbyaura-dev.atlassian.net/wiki/pages/65681',
+      body: '<p>Rollback plan: revert env secret and disable feature flag within 60 seconds.</p>',
+      version: 2,
+      verifiedConfluence: true,
+    },
+  ];
+
+  // First pass to compute exact contentHash
+  const pre = evaluateReleaseReadiness({ issue, confluencePages });
+  assert.equal(pre.hardBlocked, false);
+  assert.equal(pre.score, 90); // Only G5 sign-off pending on High priority
+
   const res = evaluateReleaseReadiness({
     issue,
-    confluencePages: [{ id: '65681', title: 'Webhook Rotation Runbook', url: 'https://testedbyaura-dev.atlassian.net/wiki/pages/65681' }],
-    signOff: { approvedBy: 'Rahman Huseynov', approvedAt: '2026-12-18T16:00:00Z' },
+    confluencePages,
+    signOff: {
+      approvedByAccountId: 'acc-1',
+      approvedByName: 'Rahman Huseynov',
+      approvedAt: '2026-12-18T16:00:00Z',
+      contentHash: pre.contentHash,
+    },
   });
 
   assert.equal(res.ok, true);
@@ -47,99 +76,133 @@ test('returns SAFE_TO_SHIP (100/100) when all 5 gates pass', () => {
   assert.equal(res.hardBlocked, false);
   assert.equal(res.passedCount, 5);
   assert.equal(res.ruleVersion, RULE_VERSION);
-  assert.equal(res.ruleHash.length, 16);
+  assert.equal(res.signOff.stale, false);
 });
 
-test('hard-blocks when rollback plan is missing even if other gates pass', () => {
+test('P1-1 regression: rejects negated or TODO rollback placeholders and summary-only rollback mentions', () => {
   const issue = {
     key: 'RG-202',
     fields: {
-      summary: 'Upgrade Postgres connection pool',
+      summary: 'Investigate missing rollback procedure',
       priority: { name: 'Medium' },
-      assignee: { displayName: 'Rahman Huseynov' },
+      assignee: { displayName: 'Rahman' },
       description:
-        'Acceptance criteria: Connection pool handles 500 concurrent requests with <20ms p95 latency and zero dropped queries.',
+        'Acceptance criteria: Connection pool handles 500 concurrent requests with <20ms p95 latency. No rollback plan yet; rollback is TBD.',
       subtasks: [],
       issuelinks: [],
     },
   };
   const res = evaluateReleaseReadiness({
     issue,
-    confluencePages: [{ id: '991', title: 'DB Pool Spec' }],
+    confluencePages: [{ id: '991', title: 'Rollback Runbook', body: '', verifiedConfluence: true }],
   });
 
-  assert.equal(res.score, 75);
+  assert.equal(res.gates.find((g) => g.id === 'G2_ROLLBACK_PLAN').passed, false);
   assert.equal(res.hardBlocked, true);
   assert.equal(res.verdict, 'BLOCKED_MISSING_GATES');
-  assert.ok(res.missingItems.some((m) => m.includes('Rollback')));
 });
 
-test('hard-blocks when an unresolved blocker link or open subtask exists', () => {
+test('P0-3 regression: rejects unverified/spoofed wiki pages and surfaces confluenceFetchError', () => {
+  const issue = {
+    key: 'RG-203',
+    fields: {
+      summary: 'Ship API v2',
+      priority: { name: 'High' },
+      assignee: { displayName: 'Rahman' },
+      description: 'Acceptance criteria: All 20 endpoints verified by integration tests. Rollback plan: revert release tag.',
+    },
+  };
+  const spoofed = evaluateReleaseReadiness({
+    issue,
+    confluencePages: [{ id: '1', title: 'GitHub Wiki', url: 'https://github.com/org/repo/wiki', verifiedConfluence: false }],
+  });
+  assert.equal(spoofed.gates.find((g) => g.id === 'G3_CONFLUENCE_RUNBOOK').passed, false);
+  assert.equal(spoofed.hardBlocked, true);
+
+  const errRes = evaluateReleaseReadiness({ issue, confluencePages: [], confluenceFetchError: 'HTTP 403' });
+  assert.match(errRes.gates.find((g) => g.id === 'G3_CONFLUENCE_RUNBOOK').detail, /HTTP 403/);
+});
+
+test('P1-1 regression: Gate 4 exposes exact openBlockerKeys, openSubtaskKeys, and respects statusCategory over name', () => {
   const issue = {
     key: 'RG-303',
     fields: {
       summary: 'Ship auth middleware v2',
       priority: { name: 'Medium' },
       assignee: { displayName: 'Rahman' },
-      description:
-        'Acceptance criteria: JWT rotation verified. Rollback plan: flip AUTH_V2 feature flag off immediately.',
-      subtasks: [{ key: 'RG-304', fields: { status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } } }],
+      description: 'Acceptance criteria: JWT rotation verified by test plan. Rollback plan: flip AUTH_V2 feature flag off.',
+      subtasks: [
+        // Custom name "Complete" but statusCategory is still indeterminate => MUST be treated as OPEN!
+        { key: 'RG-304', fields: { status: { name: 'Complete', statusCategory: { key: 'indeterminate' } } } },
+      ],
       issuelinks: [
         {
           type: { inward: 'is blocked by', outward: 'blocks' },
           inwardIssue: { key: 'SEC-99', fields: { status: { name: 'Open', statusCategory: { key: 'new' } } } },
+        },
+        {
+          type: { inward: 'depends on', outward: 'is depended on by' },
+          inwardIssue: { key: 'INFRA-42', fields: { status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } } },
         },
       ],
     },
   };
   const res = evaluateReleaseReadiness({
     issue,
-    confluencePages: [{ id: '12', title: 'Auth Runbook' }],
+    confluencePages: [{ id: '12', title: 'Auth Runbook', verifiedConfluence: true }],
   });
 
   assert.equal(res.hardBlocked, true);
-  assert.equal(res.verdict, 'BLOCKED_MISSING_GATES');
-  assert.ok(res.gates.find((g) => g.id === 'G4_BLOCKER_CHAIN').detail.includes('1 unresolved blocker'));
-  assert.ok(res.gates.find((g) => g.id === 'G4_BLOCKER_CHAIN').detail.includes('1 open subtask'));
+  assert.deepEqual(res.openSubtaskKeys, ['RG-304']);
+  assert.deepEqual(res.openBlockerKeys, ['SEC-99', 'INFRA-42']);
+  assert.match(res.gates.find((g) => g.id === 'G4_BLOCKER_CHAIN').detail, /SEC-99/);
 });
 
-test('returns CAUTION_NEEDS_REVIEW (70/100) when only non-blocker warnings fail on Medium priority', () => {
-  const issue = {
-    key: 'RG-404',
+test('P1-2 regression: editing issue description invalidates previous sign-off (STALE_SIGNOFF)', () => {
+  const baseIssue = {
+    key: 'RG-401',
     fields: {
-      summary: 'Update landing page copy',
-      priority: { name: 'Medium' },
-      assignee: null,
-      description: 'Short note with rollback via git revert.',
-      subtasks: [],
-      issuelinks: [],
+      summary: 'Payment gateway cutover',
+      priority: { name: 'P0 - Critical' },
+      assignee: { displayName: 'Rahman', accountId: 'acc-1' },
+      description: 'Acceptance criteria: 100% test plan pass. Rollback plan: revert deployment in 30s.',
     },
   };
-  const res = evaluateReleaseReadiness({
-    issue,
-    confluencePages: [{ id: '55', title: 'Release Notes' }],
+  const pages = [{ id: '55', title: 'Runbook', body: 'Verified steps', verifiedConfluence: true }];
+  const initial = evaluateReleaseReadiness({ issue: baseIssue, confluencePages: pages });
+
+  // Edit description after sign-off
+  const editedIssue = {
+    ...baseIssue,
+    fields: { ...baseIssue.fields, description: baseIssue.fields.description + ' Extra unreviewed change.' },
+  };
+  const afterEdit = evaluateReleaseReadiness({
+    issue: editedIssue,
+    confluencePages: pages,
+    signOff: {
+      approvedByAccountId: 'acc-1',
+      approvedByName: 'Rahman',
+      approvedAt: '2026-12-18T16:00:00Z',
+      contentHash: initial.contentHash,
+    },
   });
 
-  // G1 fails (-20 WARN), G5 fails (-10 WARN), G2/G3/G4 pass = 70
-  assert.equal(res.score, 70);
-  assert.equal(res.hardBlocked, false);
-  assert.equal(res.verdict, 'CAUTION_NEEDS_REVIEW');
+  assert.notEqual(afterEdit.contentHash, initial.contentHash);
+  assert.equal(afterEdit.signOff.stale, true);
+  assert.equal(afterEdit.gates.find((g) => g.id === 'G5_OWNER_SIGNOFF').passed, false);
 });
 
-test('ruleHash is deterministic for identical inputs', () => {
-  const payload = {
-    issue: {
-      key: 'RG-505',
-      fields: {
-        summary: 'Test determinism',
-        priority: { name: 'Low' },
-        assignee: { displayName: 'Aura' },
-        description: 'Acceptance criteria: deterministic hash check passes. Rollback: revert PR.',
-      },
+test('P1-1 regression: missing priority fails closed (treats Gate 3 as BLOCKER and requires sign-off)', () => {
+  const issue = {
+    key: 'RG-405',
+    fields: {
+      summary: 'No priority set',
+      priority: null,
+      assignee: { displayName: 'Rahman' },
+      description: 'Acceptance criteria: Verified by automated tests. Rollback plan: git revert commit.',
     },
-    confluencePages: [{ id: '1', title: 'Spec' }],
   };
-  const a = evaluateReleaseReadiness(payload);
-  const b = evaluateReleaseReadiness(payload);
-  assert.equal(a.ruleHash, b.ruleHash);
+  const res = evaluateReleaseReadiness({ issue, confluencePages: [] });
+  assert.equal(res.gates.find((g) => g.id === 'G3_CONFLUENCE_RUNBOOK').severity, 'BLOCKER');
+  assert.equal(res.hardBlocked, true);
 });
