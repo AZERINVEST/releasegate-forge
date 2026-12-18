@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import Resolver from '@forge/resolver';
 import api, { route } from '@forge/api';
 import { kvs } from '@forge/kvs';
@@ -38,16 +39,19 @@ function extractVerifiedConfluencePageId(linkObj) {
   const globalId = String(linkObj?.globalId || '');
   const url = String(linkObj?.object?.url || '');
 
-  const isConfluenceApp = appType === 'com.atlassian.confluence';
   const isAtlassianCloudWiki = /^https:\/\/[a-z0-9-]+\.atlassian\.net\/wiki\//i.test(url);
-  if (!isConfluenceApp && !isAtlassianCloudWiki) {
+  if (!isAtlassianCloudWiki) {
     return null;
   }
 
-  const fromGlobal = globalId.match(/pageId=(\d+)/i);
-  if (fromGlobal) return fromGlobal[1];
   const fromUrl = url.match(/\/pages\/(\d+)/i) || url.match(/pageId=(\d+)/i);
-  return fromUrl ? fromUrl[1] : null;
+  const fromGlobal = appType === 'com.atlassian.confluence' ? globalId.match(/pageId=(\d+)/i) : null;
+
+  if (fromUrl && fromGlobal && fromUrl[1] !== fromGlobal[1]) {
+    // Reject mismatched metadata vs URL pageId
+    return null;
+  }
+  return fromUrl ? fromUrl[1] : fromGlobal ? fromGlobal[1] : null;
 }
 
 async function getActingUser(context) {
@@ -204,12 +208,12 @@ async function performVerifiedSignOff(issueKey, noteText, context) {
   const safeKey = safeStorageSuffix(issueKey);
   await assertUserCanEditIssue(safeKey);
 
-  // Fail-closed server-side check BEFORE writing sign-off
+  // Fail-closed server-side check BEFORE writing sign-off (block if any Gate 1-4 blocker fails!)
   const preCheck = await runAudit(safeKey, { persistHistory: false });
-  if (!preCheck.ok || preCheck.hardBlocked) {
+  if (!preCheck.ok || preCheck.preSignOffBlocked) {
     return {
       ...preCheck,
-      actionError: 'Sign-off refused (fail-closed): resolve all BLOCKER gates before recording release sign-off.',
+      actionError: 'Sign-off refused (fail-closed): resolve all prerequisite BLOCKER gates (rollback, runbook, open blockers) before recording sign-off.',
     };
   }
 
@@ -218,20 +222,27 @@ async function performVerifiedSignOff(issueKey, noteText, context) {
     throw new Error('Cannot record sign-off without a verified Atlassian user accountId.');
   }
 
+  const nowIso = new Date().toISOString();
   const record = {
     issueKey: safeKey,
     approvedByAccountId: actor.accountId,
     approvedByName: actor.displayName,
     note: String(noteText || 'Verified release gates').slice(0, 240),
     contentHash: preCheck.contentHash,
-    approvedAt: new Date().toISOString(),
+    approvedAt: nowIso,
   };
 
+  // Write immutable per-event KVS key + bounded display log
+  const eventKey = `signoff-event:${safeKey}:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`;
   const logKey = signOffLogStorageKey(safeKey);
   const prevLog = (await kvs.get(logKey)) || [];
-  const nextLog = [{ action: 'SIGNED_OFF', ...record }, ...(Array.isArray(prevLog) ? prevLog : [])].slice(0, 25);
+  const nextLog = [{ action: 'SIGNED_OFF', eventKey, ...record }, ...(Array.isArray(prevLog) ? prevLog : [])].slice(0, 25);
 
-  await Promise.all([kvs.set(signOffStorageKey(safeKey), record), kvs.set(logKey, nextLog)]);
+  await Promise.all([
+    kvs.set(signOffStorageKey(safeKey), record),
+    kvs.set(eventKey, { action: 'SIGNED_OFF', ...record }),
+    kvs.set(logKey, nextLog),
+  ]);
   return runAudit(safeKey, { persistHistory: true });
 }
 
@@ -326,15 +337,18 @@ export async function auditRunbookHandler(payload, context) {
   try {
     const bundle = await loadIssueBundle(issueKey);
     const report = evaluateReleaseReadiness(bundle);
+    const runbookGate = report.gates.find((g) => g.id === 'G3_CONFLUENCE_RUNBOOK');
+    const runbookCoveragePass = Boolean(runbookGate?.passed && report.runbookRollbackPass);
     return {
-      ok: report.ok,
+      ok: report.ok && runbookCoveragePass,
       issueKey: report.issueKey,
       linkedConfluenceCount: report.linkedConfluencePages.length,
       linkedConfluencePages: report.linkedConfluencePages,
+      runbookRollbackPass: report.runbookRollbackPass,
       rollbackGate: report.gates.find((g) => g.id === 'G2_ROLLBACK_PLAN'),
-      runbookGate: report.gates.find((g) => g.id === 'G3_CONFLUENCE_RUNBOOK'),
-      verdict: report.verdict,
-      hardBlocked: report.hardBlocked,
+      runbookGate,
+      verdict: runbookCoveragePass ? report.verdict : 'BLOCKED_MISSING_GATES',
+      hardBlocked: report.hardBlocked || !runbookCoveragePass,
       ruleHash: report.ruleHash,
     };
   } catch (err) {
@@ -355,6 +369,14 @@ export async function recordSignOffHandler(payload, context) {
       verdict: 'BLOCKED_MISSING_GATES',
       hardBlocked: true,
       error: 'Please provide a valid Jira issueKey (e.g. KAN-1).',
+    };
+  }
+  if (payload?.confirmed !== true) {
+    return {
+      ok: false,
+      verdict: 'BLOCKED_MISSING_GATES',
+      hardBlocked: true,
+      error: 'Explicit human confirmation (confirmed: true) is required before recording release sign-off.',
     };
   }
   try {

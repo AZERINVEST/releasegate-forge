@@ -147,7 +147,7 @@ const App = () => {
             <Button
               appearance="primary"
               onClick={handleSignOff}
-              isDisabled={busy || report.hardBlocked}
+              isDisabled={busy || report.preSignOffBlocked}
             >
               {report.signOff?.stale ? 'Re-Sign Release' : 'Record Release Sign-Off'}
             </Button>

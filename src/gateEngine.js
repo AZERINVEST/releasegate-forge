@@ -142,17 +142,21 @@ export function evaluateReleaseReadiness({
   };
 
   // Gate 3: Linked Confluence Runbook / Spec Coverage (20 pts — BLOCKER on High/Critical/Unset)
-  const hasRunbook = validPages.length > 0 && !confluenceFetchError;
+  const verifiedBodies = validPages.map((p) => extractPlainText(p.body || '')).filter(Boolean);
+  const hasNonEmptyRunbook = verifiedBodies.length > 0 && !confluenceFetchError;
+  const hasRunbookRollback = verifiedBodies.some(hasValidRollbackPlan);
   const gate3 = {
     id: 'G3_CONFLUENCE_RUNBOOK',
     name: 'Linked Confluence Runbook / Spec',
     weight: 20,
-    passed: hasRunbook,
-    severity: hasRunbook ? 'PASS' : isHighRiskPriority ? 'BLOCKER' : 'WARN',
+    passed: hasNonEmptyRunbook,
+    severity: hasNonEmptyRunbook ? 'PASS' : isHighRiskPriority ? 'BLOCKER' : 'WARN',
     detail: confluenceFetchError
       ? `Confluence lookup failed (${confluenceFetchError}) — fail-closed.`
-      : hasRunbook
-      ? `${validPages.length} verified Confluence page(s) linked (${validPages.map((p) => p.title || p.id).slice(0, 2).join(', ')}).`
+      : hasNonEmptyRunbook
+      ? `${validPages.length} verified non-empty Confluence page(s) linked (${validPages.map((p) => p.title || p.id).slice(0, 2).join(', ')}).`
+      : validPages.length > 0
+      ? 'Linked Confluence page has an empty body — add release/rollback instructions.'
       : 'No verified Atlassian Confluence runbook/spec page is linked to this Jira issue.',
   };
 
@@ -208,17 +212,18 @@ export function evaluateReleaseReadiness({
   });
   const contentHash = crypto.createHash('sha256').update(contentPayload).digest('hex');
 
-  // Gate 5: Ownership & Fresh Verified Release Sign-Off (10 pts)
+  // Gate 5: Ownership & Fresh Verified Release Sign-Off (10 pts — BLOCKER when High/Critical/Unset lacks fresh sign-off!)
   const hasAssignee = Boolean(fields.assignee && (fields.assignee.displayName || fields.assignee.accountId));
   const signOffStale = Boolean(signOff && (!signOff.contentHash || signOff.contentHash !== contentHash));
   const hasFreshSignOff = Boolean(signOff && signOff.approvedByAccountId && signOff.approvedAt && !signOffStale);
   const gate5Passed = hasAssignee && (!isHighRiskPriority || hasFreshSignOff);
+  const gate5HardBlocked = isHighRiskPriority && !hasFreshSignOff;
   const gate5 = {
     id: 'G5_OWNER_SIGNOFF',
     name: 'Ownership & Release Sign-Off',
     weight: 10,
     passed: gate5Passed,
-    severity: gate5Passed ? 'PASS' : 'WARN',
+    severity: gate5Passed ? 'PASS' : gate5HardBlocked ? 'BLOCKER' : 'WARN',
     detail: gate5Passed
       ? hasFreshSignOff
         ? `Assigned to ${fields.assignee.displayName || fields.assignee.accountId}; verified sign-off by ${signOff.approvedByName || signOff.approvedByAccountId}.`
@@ -227,12 +232,16 @@ export function evaluateReleaseReadiness({
       ? 'Issue has no assigned release owner.'
       : signOffStale
       ? 'Previous sign-off is STALE because issue content, blockers, or runbook changed — re-sign required.'
-      : `High-risk or unset priority (${priorityName}) requires a recorded ReleaseGate sign-off after blockers clear.`,
+      : `High-risk or unset priority (${priorityName}) requires a recorded ReleaseGate sign-off before shipping.`,
   };
 
   const gates = [gate1, gate2, gate3, gate4, gate5];
   const score = gates.reduce((acc, g) => acc + (g.passed ? g.weight : 0), 0);
 
+  // preSignOffBlocked tracks Gates 1-4 blockers so humans CAN record sign-off once Gates 1-4 clear!
+  const preSignOffBlocked = gates
+    .filter((g) => g.id !== 'G5_OWNER_SIGNOFF')
+    .some((g) => !g.passed && g.severity === 'BLOCKER');
   const hardBlocked = gates.some((g) => !g.passed && g.severity === 'BLOCKER');
   let verdict = 'SAFE_TO_SHIP';
   if (hardBlocked || score < 60) {
@@ -259,6 +268,8 @@ export function evaluateReleaseReadiness({
     score,
     verdict,
     hardBlocked,
+    preSignOffBlocked,
+    runbookRollbackPass: hasRunbookRollback,
     passedCount: gates.filter((g) => g.passed).length,
     totalGates: gates.length,
     gates,

@@ -94,6 +94,11 @@ modules:
           type: string
           required: true
           description: Jira issue key being approved
+        confirmed:
+          title: Explicit Human Confirmation
+          type: boolean
+          required: true
+          description: Must be true only after the human user explicitly confirms release sign-off
         note:
           title: Sign-Off Note
           type: string

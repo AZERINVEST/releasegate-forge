@@ -54,10 +54,13 @@ test('returns SAFE_TO_SHIP (100/100) when all 5 gates pass with verified Conflue
     },
   ];
 
-  // First pass to compute exact contentHash
+  // First pass to compute exact contentHash — P0-1 regression: High-priority WITHOUT sign-off MUST be BLOCKED_MISSING_GATES!
   const pre = evaluateReleaseReadiness({ issue, confluencePages });
-  assert.equal(pre.hardBlocked, false);
-  assert.equal(pre.score, 90); // Only G5 sign-off pending on High priority
+  assert.equal(pre.hardBlocked, true);
+  assert.equal(pre.preSignOffBlocked, false);
+  assert.equal(pre.verdict, 'BLOCKED_MISSING_GATES');
+  assert.equal(pre.score, 90);
+  assert.equal(pre.runbookRollbackPass, true);
 
   const res = evaluateReleaseReadiness({
     issue,
@@ -205,4 +208,25 @@ test('P1-1 regression: missing priority fails closed (treats Gate 3 as BLOCKER a
   const res = evaluateReleaseReadiness({ issue, confluencePages: [] });
   assert.equal(res.gates.find((g) => g.id === 'G3_CONFLUENCE_RUNBOOK').severity, 'BLOCKER');
   assert.equal(res.hardBlocked, true);
+  assert.equal(res.verdict, 'BLOCKED_MISSING_GATES');
+});
+
+test('External P1-1 regression: empty Confluence body fails Gate 3 and sets runbookRollbackPass=false', () => {
+  const issue = {
+    key: 'RG-406',
+    fields: {
+      summary: 'Empty runbook check',
+      priority: { name: 'High' },
+      assignee: { displayName: 'Rahman' },
+      description: 'Acceptance criteria: Verified by automated tests. Rollback plan: git revert commit.',
+    },
+  };
+  const res = evaluateReleaseReadiness({
+    issue,
+    confluencePages: [{ id: '99', title: 'Empty Page', body: '', verifiedConfluence: true }],
+  });
+  assert.equal(res.gates.find((g) => g.id === 'G3_CONFLUENCE_RUNBOOK').passed, false);
+  assert.equal(res.runbookRollbackPass, false);
+  assert.equal(res.hardBlocked, true);
+  assert.equal(res.verdict, 'BLOCKED_MISSING_GATES');
 });
