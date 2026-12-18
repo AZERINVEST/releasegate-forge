@@ -49,20 +49,21 @@ function isDoneStatus(statusObj) {
 function hasValidRollbackPlan(text) {
   if (!text || text.length < 15) return false;
   const sentences = text.split(/[\n.!?;]+/).map((s) => s.trim()).filter(Boolean);
-  const positiveRe = /\b(rollback|roll back|revert|feature flag|kill switch|fallback plan|recovery plan|hotfix procedure)\b/i;
-  const negativeRe = /\b(no|not|none|missing|without|lacks?|tbd|todo|pending|needs?)\b.{0,28}\b(rollback|roll back|revert|feature flag|kill switch|fallback|recovery)\b|\b(rollback|roll back|revert|feature flag|kill switch|fallback|recovery)\b.{0,24}\b(tbd|todo|missing|none|not yet|n\/a|pending)\b/i;
+  const directActionRe = /\b(rollback plan|roll\s*back|revert\s+(to|commit|pr|release|env|deployment|tag|migration|secret)|kill\s*switch|fallback\s*plan|recovery\s*plan|hotfix\s*procedure|redeploy\s+previous|restore\s+(snapshot|backup|previous))\b/i;
+  const flagDisableRe = /\b(disable|turn\s+off|flip\s+off|toggle\s+off|switch\s+off)\b.{0,30}\b(feature\s*flag|flag)\b|\b(feature\s*flag|flag)\b.{0,30}\b(disable|turn\s+off|flip\s+off|toggle\s+off|off)\b/i;
+  const negativeRe = /\b(no|not|none|missing|without|lacks?|tbd|todo|pending|needs?|cannot|can't|won't|will\s+not|no\s+need)\b.{0,32}\b(rollback|roll\s*back|revert|feature\s*flag|kill\s*switch|fallback|recovery)\b|\b(rollback|roll\s*back|revert|feature\s*flag|kill\s*switch|fallback|recovery)\b.{0,32}\b(is\s+not|isn't|not\s+required|not\s+needed|not\s+applicable|unnecessary|tbd|todo|missing|none|not\s+yet|n\/a|pending|later)\b/i;
 
-  return sentences.some((s) => positiveRe.test(s) && !negativeRe.test(s));
+  return sentences.some((s) => (directActionRe.test(s) || flagDisableRe.test(s)) && !negativeRe.test(s));
 }
 
 /**
- * Detects real acceptance criteria / test plan while rejecting trivial placeholders ("TBD", "TODO", "[ ]").
+ * Detects real acceptance criteria / test plan while rejecting trivial placeholders ("TBD", "TODO", "will be added later").
  */
 function hasValidAcceptanceCriteria(descText) {
   if (!descText || descText.length < 60) return false;
   const sentences = descText.split(/[\n.!?;]+/).map((s) => s.trim()).filter(Boolean);
   const criteriaRe = /\b(acceptance criteria|given\s+.+\s+when\s+|test plan|verification|definition of done|expected behavior|verified by|integration tests?)\b/i;
-  const placeholderRe = /\b(acceptance criteria|test plan|verification|definition of done)\b.{0,20}\b(tbd|todo|none|n\/a|pending)\b/i;
+  const placeholderRe = /\b(acceptance criteria|test plan|verification|definition of done)\b.{0,32}\b(tbd|todo|none|n\/a|pending|later|will\s+be\s+added|coming\s+soon|to\s+be\s+determined)\b/i;
   return sentences.some((s) => criteriaRe.test(s) && !placeholderRe.test(s));
 }
 
@@ -150,7 +151,7 @@ export function evaluateReleaseReadiness({
     name: 'Linked Confluence Runbook / Spec',
     weight: 20,
     passed: hasNonEmptyRunbook,
-    severity: hasNonEmptyRunbook ? 'PASS' : isHighRiskPriority ? 'BLOCKER' : 'WARN',
+    severity: hasNonEmptyRunbook ? 'PASS' : (confluenceFetchError || isHighRiskPriority) ? 'BLOCKER' : 'WARN',
     detail: confluenceFetchError
       ? `Confluence lookup failed (${confluenceFetchError}) — fail-closed.`
       : hasNonEmptyRunbook
@@ -196,17 +197,23 @@ export function evaluateReleaseReadiness({
       : `Unresolved dependencies — blockers: [${openBlockerKeys.join(', ') || 'none'}], open subtasks: [${openSubtaskKeys.join(', ') || 'none'}].`,
   };
 
-  // Compute full SHA-256 contentHash BEFORE evaluating sign-off staleness
+  // Compute full SHA-256 contentHash BEFORE evaluating sign-off staleness (binds summary, assignee, status, description, Confluence titles/versions/bodies, blockers)
   const contentPayload = JSON.stringify({
     ruleVersion: RULE_VERSION,
     key: issue.key,
+    summary: summaryText,
+    assignee: fields.assignee?.accountId || fields.assignee?.displayName || null,
+    status: fields.status?.name || null,
     priority: priorityName,
     descHash: crypto.createHash('sha256').update(descText).digest('hex'),
-    confluence: validPages.map((p) => ({
-      id: p.id,
-      version: p.version || null,
-      bodyHash: crypto.createHash('sha256').update(extractPlainText(p.body || '')).digest('hex'),
-    })),
+    confluence: validPages
+      .map((p) => ({
+        id: p.id,
+        title: p.title || '',
+        version: p.version || null,
+        bodyHash: crypto.createHash('sha256').update(extractPlainText(p.body || '')).digest('hex'),
+      }))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id))),
     openBlockerKeys: [...openBlockerKeys].sort(),
     openSubtaskKeys: [...openSubtaskKeys].sort(),
   });

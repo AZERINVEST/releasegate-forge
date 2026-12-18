@@ -218,7 +218,7 @@ test('External P1-1 regression: empty Confluence body fails Gate 3 and sets runb
       summary: 'Empty runbook check',
       priority: { name: 'High' },
       assignee: { displayName: 'Rahman' },
-      description: 'Acceptance criteria: Verified by automated tests. Rollback plan: git revert commit.',
+      description: 'Acceptance criteria: Verified by automated tests. Rollback plan: revert release tag.',
     },
   };
   const res = evaluateReleaseReadiness({
@@ -227,6 +227,87 @@ test('External P1-1 regression: empty Confluence body fails Gate 3 and sets runb
   });
   assert.equal(res.gates.find((g) => g.id === 'G3_CONFLUENCE_RUNBOOK').passed, false);
   assert.equal(res.runbookRollbackPass, false);
+  assert.equal(res.hardBlocked, true);
+  assert.equal(res.verdict, 'BLOCKED_MISSING_GATES');
+});
+
+test('Audit2 P0-2 regression: rejects "Rollback is not required.", bare "feature flag" mention, and "will be added later" AC', () => {
+  for (const badDesc of [
+    'Acceptance criteria: 20 integration tests pass in CI. Rollback is not required for this release.',
+    'Acceptance criteria: 20 integration tests pass in CI. We will deploy behind a feature flag.',
+  ]) {
+    const res = evaluateReleaseReadiness({
+      issue: {
+        key: 'RG-407',
+        fields: { summary: 'Test', priority: { name: 'Medium' }, assignee: { displayName: 'Rahman' }, description: badDesc },
+      },
+      confluencePages: [{ id: '1', title: 'Spec', body: 'Deployment overview only', verifiedConfluence: true }],
+    });
+    assert.equal(res.gates.find((g) => g.id === 'G2_ROLLBACK_PLAN').passed, false);
+    assert.equal(res.verdict, 'BLOCKED_MISSING_GATES');
+  }
+
+  const badAc = evaluateReleaseReadiness({
+    issue: {
+      key: 'RG-408',
+      fields: {
+        summary: 'Test AC',
+        priority: { name: 'Medium' },
+        assignee: { displayName: 'Rahman' },
+        description: 'Acceptance criteria will be added later once QA finishes. Rollback plan: revert release commit.',
+      },
+    },
+    confluencePages: [{ id: '1', title: 'Spec', body: 'Rollback plan: revert commit', verifiedConfluence: true }],
+  });
+  assert.equal(badAc.gates.find((g) => g.id === 'G1_ACCEPTANCE_CRITERIA').passed, false);
+});
+
+test('Audit2 P0-3 regression: changing summary or assignee invalidates previous sign-off', () => {
+  const base = {
+    key: 'RG-409',
+    fields: {
+      summary: 'Original release scope',
+      priority: { name: 'High' },
+      assignee: { displayName: 'Rahman', accountId: 'acc-1' },
+      description: 'Acceptance criteria: 100% test plan pass. Rollback plan: revert deployment in 30s.',
+    },
+  };
+  const pages = [{ id: '55', title: 'Runbook', body: 'Rollback plan: revert tag', verifiedConfluence: true }];
+  const init = evaluateReleaseReadiness({ issue: base, confluencePages: pages });
+  const signOff = { approvedByAccountId: 'acc-1', approvedByName: 'Rahman', approvedAt: '2026-12-18T16:00:00Z', contentHash: init.contentHash };
+
+  const renamed = evaluateReleaseReadiness({
+    issue: { ...base, fields: { ...base.fields, summary: 'Expanded unreviewed scope' } },
+    confluencePages: pages,
+    signOff,
+  });
+  assert.equal(renamed.signOff.stale, true);
+  assert.equal(renamed.verdict, 'BLOCKED_MISSING_GATES');
+
+  const reassigned = evaluateReleaseReadiness({
+    issue: { ...base, fields: { ...base.fields, assignee: { displayName: 'Other Dev', accountId: 'acc-2' } } },
+    confluencePages: pages,
+    signOff,
+  });
+  assert.equal(reassigned.signOff.stale, true);
+  assert.equal(reassigned.verdict, 'BLOCKED_MISSING_GATES');
+});
+
+test('Audit2 P1-1 regression: confluenceFetchError hard-blocks even Medium priority issues', () => {
+  const res = evaluateReleaseReadiness({
+    issue: {
+      key: 'RG-410',
+      fields: {
+        summary: 'Medium priority with Confluence outage',
+        priority: { name: 'Medium' },
+        assignee: { displayName: 'Rahman' },
+        description: 'Acceptance criteria: Verified by automated tests. Rollback plan: revert commit.',
+      },
+    },
+    confluencePages: [],
+    confluenceFetchError: 'Confluence page 99 HTTP 500',
+  });
+  assert.equal(res.gates.find((g) => g.id === 'G3_CONFLUENCE_RUNBOOK').severity, 'BLOCKER');
   assert.equal(res.hardBlocked, true);
   assert.equal(res.verdict, 'BLOCKED_MISSING_GATES');
 });
