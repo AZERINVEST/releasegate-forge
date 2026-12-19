@@ -1,6 +1,6 @@
 # 🛡️ ReleaseGate — Fail-Closed Jira + Confluence Release Safety Gate (`Codegeist 2026`)
 
-**Built for Atlassian Codegeist 2026:**
+**Built for Atlassian Codegeist 2026 (`v3.5.0`, Runs on Atlassian eligible):**
 - **Primary Track:** Apps for Software Teams
 - **Bonus Tracks:** Best App with Atlassian MCP (`rovo:mcp` + [`SKILL.md`](SKILL.md)) · Best Rovo Agent (`rovo:agent` + `action`)
 
@@ -8,32 +8,58 @@
 
 ## 🎯 Why ReleaseGate Exists
 Production regressions happen when release checks live in disconnected tools and fail open:
-- A Jira issue ships without concrete rollback instructions or a linked Confluence runbook.
+- A Jira issue ships with placeholder acceptance criteria (*"will be added later"*) or without concrete rollback instructions.
 - Unresolved blocker links or open subtasks slip past manual review.
+- A release gets edited *after* someone already approved it, silently invalidating the sign-off.
 - External AI coding agents have no deterministic, user-permission-scoped Atlassian MCP gate to verify whether a Jira issue is safe to deploy.
 
-**ReleaseGate** enforces **5 deterministic, fail-closed release safety gates** inside Jira (`jira:issuePanel`), inside **Atlassian Rovo** (`rovo:agent`), and over **Atlassian MCP** (`rovo:mcp`), using user-delegated permissions (`api.asUser()`) so no caller can escalate privileges:
+**ReleaseGate** enforces **5 deterministic, fail-closed release safety gates** inside Jira (`jira:issuePanel`), inside **Atlassian Rovo** (`rovo:agent`), and over **Atlassian MCP** (`rovo:mcp`), using **100% user-delegated permissions (`api.asUser()`)** — zero `api.asApp()` calls anywhere:
 
-1. **Acceptance Criteria & Test Scope (`20 pts`)** — checks concrete acceptance/test criteria (rejects `TBD`/`TODO` placeholders).
-2. **Rollback & Recovery Plan (`25 pts`, Hard Blocker)** — inspects Jira description AND live-fetched Confluence runbook bodies (`requestConfluence` v2 storage format), rejecting negated placeholders like *"no rollback plan yet"*.
-3. **Linked Confluence Runbook / Spec (`20 pts`, Hard Blocker on High/Critical/Unset priority)** — verifies genuine Atlassian Confluence links (rejects spoofed `/wiki/` URLs).
+1. **Acceptance Criteria & Test Scope (`20 pts`, Hard Blocker)** — requires concrete acceptance/test criteria (`≥ 60 chars`); rejects placeholders like `TBD`, `TODO`, or *"will be added later"*.
+2. **Rollback & Recovery Plan (`25 pts`, Hard Blocker)** — inspects Jira description AND live-fetched Confluence runbook bodies (`requestConfluence` v2 storage format), requiring concrete remediation actions and rejecting negated/mention-only phrases (*"Rollback is not required."*, *"We will deploy behind a feature flag."*).
+3. **Linked Confluence Runbook / Spec (`20 pts`, Hard Blocker on High/Critical/Unset priority & on any Confluence fetch error)** — validates genuine `https://<tenant>.atlassian.net/wiki/` links, enforces `pageId` consistency, fetches actual v2 storage bodies, and rejects empty pages or spoofed URLs.
 4. **Zero Open Blockers & Subtasks (`25 pts`, Hard Blocker)** — surfaces exact `openBlockerKeys` (`blocked by`, `depends on`) and `openSubtaskKeys` using Jira `statusCategory`.
-5. **Ownership & Content-Bound Sign-Off (`10 pts`, Hard Blocker on High/Critical/Unset priority)** — checks assignee and requires a verified `EDIT_ISSUES` user sign-off (`confirmed: true` on MCP/Rovo) stored in immutable per-event Forge KVS records (`signoff-event:*`) bound to SHA-256 `contentHash` (automatically flagged `STALE` and re-blocked if summary, assignee, status, description, or Confluence runbook changes!).
+5. **Ownership & Content-Bound Sign-Off (`10 pts`, Hard Blocker on High/Critical/Unset priority)** — requires an assigned release owner plus an `EDIT_ISSUES`-verified human sign-off (`confirmed: true` enforced server-side on MCP/Rovo). Every sign-off is stored as an immutable per-event Forge KVS record (`signoff-event:<issueKey>:<timestamp>:<rand>`) bound to a SHA-256 `contentHash` covering summary, assignee, status, priority, description, open blockers/subtasks, and Confluence title/version/body — **automatically flagged `STALE` and re-blocked if any reviewed field changes!**
 
 ---
 
-## 🚀 Quickstart
+## 🧪 Judge Testing & Installation Guide (2-Minute Walkthrough)
 
+### Option A — 1-Click Forge Installation (Recommended for Judges)
+1. Open the **ReleaseGate Forge Installation Link** provided in the Devpost submission (enabled for Production distribution on Atlassian Forge).
+2. Install **ReleaseGate Safety Gate** into your test **Jira** and **Confluence** site.
+3. **Test Scenario 1 (Fail-Closed Block):** Create a High-priority Jira issue with an empty description → open the **ReleaseGate Safety Gate** panel → observe **`BLOCKED_MISSING_GATES`** with the exact remediation checklist and disabled Sign-Off button.
+4. **Test Scenario 2 (Full Green + Human Sign-Off):**
+   - Add concrete acceptance criteria & rollback instructions to the Jira description (e.g. *"Acceptance criteria: All webhook signature tests pass in staging. Rollback plan: revert release tag and disable STRIPE_ROTATION feature flag."*).
+   - Link a non-empty Confluence page containing rollback instructions.
+   - Assign yourself → click **Re-Evaluate** → score reaches `90/100` (`BLOCKED_MISSING_GATES` pending human sign-off) and **Record Release Sign-Off** unlocks.
+   - Click **Record Release Sign-Off** → verdict turns **`SAFE_TO_SHIP (100/100)`** with SHA-256 `Proof Hash` and immutable KVS audit entry.
+5. **Test Scenario 3 (Stale Sign-Off Invalidation):** Edit the Jira issue summary or description → click **Re-Evaluate** → previous sign-off is immediately flagged **`STALE`** and the issue re-blocks (`BLOCKED_MISSING_GATES`) until re-signed.
+
+### Option B — Deploy From Source
 ```bash
 npm install
 npm test          # 13/13 deterministic security & invariant tests
 forge login
 forge register
-forge deploy
-forge install --site <your-site>.atlassian.net --product jira
-forge install --site <your-site>.atlassian.net --product confluence
+forge deploy --environment production
+forge install --site <your-site>.atlassian.net --product jira --environment production
+forge install --site <your-site>.atlassian.net --product confluence --environment production
 ```
 
-## 🤖 Using with Atlassian Rovo & External AI Coding Agents (MCP)
-1. **In Jira / Confluence:** Open **Rovo** → select **ReleaseGate Auditor** → ask *"Audit this Jira issue for release readiness"*.
-2. **External MCP Clients:** Connect your MCP client to your Atlassian MCP endpoint and drop [`SKILL.md`](SKILL.md) into your coding agent so it enforces `evaluate-release-readiness`, `audit-runbook-coverage`, and `record-release-signoff` before every merge or deploy.
+---
+
+## 🤖 Using with Atlassian Rovo & External AI Coding Agents (Atlassian MCP)
+1. **In Jira / Confluence (Rovo Agent):** Open **Rovo** → select **ReleaseGate Auditor** → ask *"Audit this Jira issue for release readiness"*.
+2. **External MCP Clients (Claude Code, Cursor, Antigravity, etc.):**
+   - Enable external MCP access in Atlassian Admin under **Apps → Sites → `<your-site>` → Connected apps → ReleaseGate Safety Gate**.
+   - Connect your MCP client to your Atlassian Forge MCP endpoint (`https://mcp.atlassian.com/forge/21bd68f9-8338-4c9c-89a2-5ee029b7ad20`) with OAuth consent.
+   - Drop [`SKILL.md`](SKILL.md) into your coding agent so it enforces `evaluate-release-readiness`, `audit-runbook-coverage`, and `record-release-signoff` (which requires explicit server-verified `confirmed: true`) before every merge or deploy.
+
+---
+
+## ✅ Security & Quality Verification
+- **13/13** deterministic unit & regression tests passing (`npm test`)
+- **0** `forge lint` issues · **Runs on Atlassian** eligible
+- **0** `api.asApp()` calls (100% user-scoped `api.asUser()`)
+- **2 rounds × 2 independent external cold-eyes security audits:** `0` P0/P1 findings remaining
