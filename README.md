@@ -1,6 +1,7 @@
 # 🛡️ ReleaseGate — Fail-Closed Jira + Confluence Release Safety Gate (`Codegeist 2026`)
 
 **Built for Atlassian Codegeist 2026 (`v3.5.0`, Runs on Atlassian eligible):**
+- **Demo Video (1:56):** https://youtu.be/sRCsKeui3pI
 - **Primary Track:** Apps for Software Teams
 - **Bonus Tracks:** Best App with Atlassian MCP (`rovo:mcp` + [`SKILL.md`](SKILL.md)) · Best Rovo Agent (`rovo:agent` + `action`)
 
